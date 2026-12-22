@@ -1,129 +1,85 @@
-name: Build Android APK
+name: Listen to dataset samples
 
-# Runs on every push, and can also be started by hand from the "Actions" tab.
+# ينزّل حزمة من Mozilla Data Collective ويعطيك بضعة تسجيلات للسماع فقط.
 on:
-  push:
   workflow_dispatch:
+    inputs:
+      dataset:
+        description: "رابط صفحة الحزمة في الموقع"
+        required: true
+      count:
+        description: "عدد الملفات"
+        default: "10"
 
-env:
-  GODOT_VERSION: "4.4.1"
+permissions:
+  contents: read
 
 jobs:
-  apk:
+  samples:
     runs-on: ubuntu-22.04
-    timeout-minutes: 40
+    timeout-minutes: 30
     steps:
-      - name: Check out the project
-        uses: actions/checkout@v4
-
-      - name: Unpack the project if it was uploaded as a ZIP file
-        run: |
-          if [ ! -f project.godot ]; then
-            z="$(ls ./*.zip | head -n1)"
-            echo "Unpacking $z"
-            unzip -q "$z" -d _unzipped
-            proj="$(dirname "$(find _unzipped -name project.godot | head -n1)")"
-            # ملف names.txt المرفوع بجانب الـ ZIP له الأولوية
-            if [ -f names.txt ]; then cp names.txt "$RUNNER_TEMP/names.txt"; fi
-            cp -a "$proj"/. .
-            if [ -f "$RUNNER_TEMP/names.txt" ]; then cp "$RUNNER_TEMP/names.txt" names.txt; fi
-          fi
-          ls
-
-      - name: Install Java 17
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Install the Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: >-
-            platform-tools
-            build-tools;34.0.0
-            build-tools;35.0.1
-            platforms;android-34
-            platforms;android-35
-            cmdline-tools;latest
-            cmake;3.10.2.4988404
-            ndk;23.2.8568313
-
-      - name: Install Godot and its export templates
-        run: |
-          set -e
-          base="https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}-stable"
-          wget -q "$base/Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
-          wget -q "$base/Godot_v${GODOT_VERSION}-stable_export_templates.tpz"
-          unzip -q "Godot_v${GODOT_VERSION}-stable_linux.x86_64.zip"
-          sudo mv "Godot_v${GODOT_VERSION}-stable_linux.x86_64" /usr/local/bin/godot
-          mkdir -p "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable"
-          unzip -q "Godot_v${GODOT_VERSION}-stable_export_templates.tpz" -d templates_tmp
-          mv templates_tmp/templates/* "$HOME/.local/share/godot/export_templates/${GODOT_VERSION}.stable/"
-          godot --version
-
-      - name: Tell Godot where the Android SDK and Java are
-        run: |
-          set -e
-          mkdir -p "$HOME/.config/godot"
-          cat > "$HOME/.config/godot/editor_settings-4.4.tres" <<EOF
-          [gd_resource type="EditorSettings" format=3]
-
-          [resource]
-          export/android/android_sdk_path = "${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
-          export/android/java_sdk_path = "${JAVA_HOME}"
-          EOF
-          cat "$HOME/.config/godot/editor_settings-4.4.tres"
-
-      - name: Create a debug signing key
-        run: |
-          set -e
-          keytool -keyalg RSA -genkeypair -alias androiddebugkey -keypass android \
-            -keystore "$RUNNER_TEMP/debug.keystore" -storepass android \
-            -dname "CN=Android Debug,O=Android,C=US" -validity 9999 -deststoretype pkcs12
-          echo "GODOT_ANDROID_KEYSTORE_DEBUG_PATH=$RUNNER_TEMP/debug.keystore" >> "$GITHUB_ENV"
-          echo "GODOT_ANDROID_KEYSTORE_DEBUG_USER=androiddebugkey" >> "$GITHUB_ENV"
-          echo "GODOT_ANDROID_KEYSTORE_DEBUG_PASSWORD=android" >> "$GITHUB_ENV"
-
-      - name: Download the new voices
-        run: sh get_voices.sh
-
-      - name: Restore the saved name voices
-        uses: actions/cache/restore@v4
-        with:
-          path: .namecache
-          key: names-${{ github.run_id }}
-          restore-keys: names-
-
-      - name: Make the name voices (SpeechGen)
+      - name: Download a few recordings
         env:
-          SPEECHGEN_TOKEN: ${{ secrets.SPEECHGEN_TOKEN }}
-          SPEECHGEN_EMAIL: ${{ secrets.SPEECHGEN_EMAIL }}
-          VOICE: ${{ vars.VOICE }}
-        run: python3 make_names.py
-
-      - name: Save the name voices
-        if: always() && hashFiles('.namecache/*.mp3') != ''
-        uses: actions/cache/save@v4
-        with:
-          path: .namecache
-          key: names-${{ github.run_id }}-${{ github.run_attempt }}
-
-      - name: Import the assets
+          MDC_API_KEY: ${{ secrets.MDC_API_KEY }}
+          DATASET: ${{ inputs.dataset }}
+          COUNT: ${{ inputs.count }}
         run: |
-          # The first import can crash on exit on some runners; the second run finishes the job.
-          godot --headless --path . --import || true
-          godot --headless --path . --import
+          python3 - <<'EOF'
+          import hashlib, json, os, pathlib, shutil, sys, tarfile
+          import urllib.error, urllib.parse, urllib.request
 
-      - name: Export the APK
-        run: |
-          mkdir -p build
-          godot --headless --path . --export-debug "Android" build/NitroNova.apk
-          ls -lh build
+          API = "https://mozilladatacollective.com/api"
+          key = os.environ.get("MDC_API_KEY", "").strip()
+          if not key:
+              sys.exit("::error::أضف MDC_API_KEY في Secrets")
+          ref = os.environ["DATASET"].strip().split("?")[0].rstrip("/").split("/")[-1]
+          count = int(os.environ.get("COUNT") or 10)
 
-      - name: Upload the APK
+          def call(path, method="GET"):
+              req = urllib.request.Request(API + path, method=method, headers={
+                  "Authorization": "Bearer " + key, "User-Agent": "listen-samples"})
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as r:
+                      return json.load(r)
+              except urllib.error.HTTPError as e:
+                  sys.exit("::error::HTTP %s: %s" % (e.code, e.read().decode(errors="replace")[:300]))
+
+          info = call("/datasets/" + urllib.parse.quote(ref))
+          dl = call("/datasets/%s/download" % info.get("id", ref), "POST")
+          size = int(dl.get("sizeBytes") or 0)
+          print("file:", dl.get("filename"), "bytes:", size)
+          if size > 5_000_000_000:
+              sys.exit("::error::الحزمة كبيرة جداً، اختر حزمة Delta صغيرة")
+
+          digest = hashlib.sha256()
+          with urllib.request.urlopen(dl["downloadUrl"], timeout=120) as r, open("pack", "wb") as f:
+              while chunk := r.read(1 << 20):
+                  f.write(chunk)
+                  digest.update(chunk)
+          expected = str(dl.get("checksum") or "").lower()[-64:]
+          if expected and expected != digest.hexdigest():
+              print("::warning::بصمة الملف لا تطابق المعلنة")
+
+          out = pathlib.Path("samples")
+          out.mkdir()
+          found = 0
+          with tarfile.open("pack", "r|*") as t:
+              for m in t:
+                  if found >= count:
+                      break
+                  if m.isfile() and m.name.endswith(".mp3"):
+                      with t.extractfile(m) as src, open(out / pathlib.Path(m.name).name, "wb") as dst:
+                          shutil.copyfileobj(src, dst)
+                      found += 1
+          if not found:
+              sys.exit("::error::لا توجد ملفات mp3 في الحزمة")
+          print("samples:", found)
+          EOF
+
+      - name: Upload the recordings
         uses: actions/upload-artifact@v4
         with:
-          name: NitroNova-apk
-          path: build/NitroNova.apk
-          if-no-files-found: error
+          name: samples
+          path: samples/
+          retention-days: 3
